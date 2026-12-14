@@ -34,7 +34,11 @@ Corpus buildCorpus(const vector<vector<uint64_t>>& rawSets,
     for (auto& s : rawSets)
         for (auto h : s) df[h]++;
 
-    int limit = max(2, (int)(maxDf * n));            // never treat a pair-only match as boilerplate
+    // A small group of copiers must never look like "boilerplate": if 3 of 4 files
+    // share code, that is a cheating group, not a common idiom. So a fingerprint
+    // is only "common" when it is in more than MIN_COMMON_FILES files too.
+    const int MIN_COMMON_FILES = 5;
+    int limit = max(MIN_COMMON_FILES, (int)(maxDf * n));
     for (auto& [h, cnt] : df) {
         if (tmpl.count(h)) { c.ignored.insert(h); c.ignoredByTemplate++; }
         else if (n >= 4 && cnt > limit) { c.ignored.insert(h); c.ignoredByFrequency++; }
@@ -49,16 +53,29 @@ Corpus buildCorpus(const vector<vector<uint64_t>>& rawSets,
 }
 
 // Inverted index: count shared fingerprints for every pair that shares at least one.
-// Returns map (a, b) -> shared count, with a < b.
-map<pair<int,int>, int> sharedCounts(const Corpus& c) {
-    unordered_map<uint64_t, vector<int>> index;      // hash -> files containing it
-    for (int f = 0; f < (int)c.fpSets.size(); f++)
+// For each file a: walk its fingerprints, look each one up in the index, and add 1
+// to count[b] for every later file b in that bucket. A plain array + a "touched" list
+// makes this much faster than a map keyed by (a, b).
+struct SharedPair { int a, b, count; };
+
+vector<SharedPair> sharedCounts(const Corpus& c) {
+    int n = c.fpSets.size();
+    unordered_map<uint64_t, vector<int>> index;      // hash -> files containing it (increasing order)
+    for (int f = 0; f < n; f++)
         for (auto h : c.fpSets[f]) index[h].push_back(f);
 
-    map<pair<int,int>, int> shared;
-    for (auto& [h, files] : index)
-        for (size_t i = 0; i < files.size(); i++)
-            for (size_t j = i + 1; j < files.size(); j++)
-                shared[{files[i], files[j]}]++;      // files[] is in increasing order
-    return shared;
+    vector<SharedPair> result;
+    vector<int> count(n, 0), touched;
+    for (int a = 0; a < n; a++) {
+        for (auto h : c.fpSets[a]) {
+            const auto& files = index[h];
+            // files are sorted: only look at files after a, so each pair is counted once
+            for (auto it = upper_bound(files.begin(), files.end(), a); it != files.end(); ++it) {
+                if (count[*it]++ == 0) touched.push_back(*it);
+            }
+        }
+        for (int b : touched) { result.push_back({a, b, count[b]}); count[b] = 0; }
+        touched.clear();
+    }
+    return result;
 }

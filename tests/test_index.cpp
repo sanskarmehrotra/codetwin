@@ -4,6 +4,13 @@
 #include "../src/report.h"
 
 int passed = 0, failed = 0;
+
+// sharedCounts as a map (a, b) -> count, to make the checks easy to read
+map<pair<int,int>, int> sharedMap(const Corpus& c) {
+    map<pair<int,int>, int> m;
+    for (auto& p : sharedCounts(c)) m[{p.a, p.b}] = p.count;
+    return m;
+}
 #define CHECK(cond, name) do { if (cond) passed++; else { failed++; cout << "FAIL: " << name << "\n"; } } while (0)
 
 const int K = 10, W = 5;
@@ -21,7 +28,7 @@ int main() {
             s = toSet(s);
         }
         Corpus c = buildCorpus(sets, {}, 1.0);                        // maxDf 1.0 = ignore nothing
-        auto shared = sharedCounts(c);
+        auto shared = sharedMap(c);
         bool ok = true;
         for (int a = 0; a < 25 && ok; a++)
             for (int b = a + 1; b < 25 && ok; b++) {
@@ -60,7 +67,7 @@ int main() {
         Corpus c = buildCorpus(sets, {}, 0.2);
         CHECK(c.ignored.count(1000), "hash in every file is ignored as boilerplate");
         CHECK(!c.ignored.count(7777), "hash shared by only two files is kept");
-        auto shared = sharedCounts(c);
+        auto shared = sharedMap(c);
         CHECK((shared.size() == 1 && shared[{3, 8}] == 1), "only the real shared pair (3, 8) is counted");
     }
 

@@ -1,4 +1,6 @@
 #include "report.h"
+#include "sam.h"
+#include "dsu.h"
 namespace fs = std::filesystem;
 
 // CodeTwin: structural code plagiarism detector.
@@ -12,6 +14,8 @@ namespace fs = std::filesystem;
 //   --top 15          show at most this many pairs (default 15)
 //   --k 10 --w 5      k-gram size and winnowing window
 //   --trace           show every step for every file
+//   --csv             print every compared pair as CSV (fileA,fileB,score,shared) and nothing else
+//   --all-pairs       compare every pair directly instead of using the inverted index (for speed tests)
 
 struct File {
     string name;
@@ -24,7 +28,7 @@ int main(int argc, char* argv[]) {
     int k = 10, w = 5, top = 15;
     double maxDf = 0.2, threshold = 40;
     string templatePath = "data/template.cpp";
-    bool useTemplate = true, trace = false;
+    bool useTemplate = true, trace = false, csv = false, allPairsMode = false;
     vector<string> paths;
     for (int i = 1; i < argc; i++) {
         string a = argv[i];
@@ -36,6 +40,8 @@ int main(int argc, char* argv[]) {
         else if (a == "--template" && i + 1 < argc) templatePath = argv[++i];
         else if (a == "--no-template") useTemplate = false;
         else if (a == "--trace") trace = true;
+        else if (a == "--csv") csv = true;
+        else if (a == "--all-pairs") allPairsMode = true;
         else paths.push_back(a);
     }
     if (paths.empty()) {
@@ -85,18 +91,34 @@ int main(int argc, char* argv[]) {
     vector<vector<uint64_t>> rawSets;
     for (auto& f : F) rawSets.push_back(f.fpSet);
     Corpus corpus = buildCorpus(rawSets, templateHashes, maxDf);
-    auto shared = sharedCounts(corpus);
+    auto t0 = chrono::steady_clock::now();
+    vector<SharedPair> shared;
+    if (!allPairsMode) shared = sharedCounts(corpus);
+    else
+        for (int a = 0; a < (int)F.size(); a++)
+            for (int b = a + 1; b < (int)F.size(); b++) {
+                int c = intersectionSize(corpus.fpSets[a], corpus.fpSets[b]);
+                if (c > 0) shared.push_back({a, b, c});
+            }
+    double compareMs = chrono::duration<double, milli>(chrono::steady_clock::now() - t0).count();
 
     // 5. score: shared / smaller file's (filtered) fingerprint count
     struct Pair { int a, b, common; double score; };
     vector<Pair> pairs;
-    for (auto& [ab, common] : shared) {
-        auto [a, b] = ab;
+    for (auto& sp : shared) {
+        int a = sp.a, b = sp.b, common = sp.count;
         size_t smaller = min(corpus.fpSets[a].size(), corpus.fpSets[b].size());
         if (smaller == 0) continue;
         pairs.push_back({a, b, common, 100.0 * common / smaller});
     }
     sort(pairs.begin(), pairs.end(), [](const Pair& x, const Pair& y) { return x.score > y.score; });
+
+    if (csv) {
+        cout << "fileA,fileB,score,shared\n";
+        for (auto& p : pairs) printf("%s,%s,%.2f,%d\n", F[p.a].name.c_str(), F[p.b].name.c_str(), p.score, p.common);
+        fprintf(stderr, "%zu files, compare step %.1f ms\n", F.size(), compareMs);
+        return 0;
+    }
 
     if (trace) {
         for (int i = 0; i < (int)F.size(); i++)
@@ -111,7 +133,8 @@ int main(int argc, char* argv[]) {
          << " share at least one fingerprint (only these were compared)\n";
     cout << "Template: " << (templateLoaded ? templatePath : string("none"))
          << "  |  ignored " << corpus.ignoredByTemplate << " template + "
-         << corpus.ignoredByFrequency << " common (in >" << (int)(maxDf * 100) << "% of files) fingerprints\n\n";
+         << corpus.ignoredByFrequency << " common (in >" << (int)(maxDf * 100) << "% of files) fingerprints\n";
+    printf("Compare step: %.1f ms (%s)\n\n", compareMs, allPairsMode ? "all pairs" : "inverted index");
 
     int shown = 0;
     for (auto& p : pairs) {
@@ -123,8 +146,28 @@ int main(int argc, char* argv[]) {
         for (int i = 0; i < (int)blocks.size() && i < 3; i++)
             printf("        lines %d-%d  <->  lines %d-%d\n", blocks[i].aStart, blocks[i].aEnd,
                    blocks[i].bStart, blocks[i].bEnd);
+        // longest token-for-token identical block (suffix automaton)
+        auto& TA = F[p.a].tokens; auto& TB = F[p.b].tokens;
+        CommonBlock cb = longestCommonBlock(tokenTypes(TA), tokenTypes(TB));
+        if (cb.len > 0)
+            printf("        longest identical block: %d tokens (lines %d-%d  <->  lines %d-%d)\n", cb.len,
+                   TA[cb.aStart].line, TA[cb.aStart + cb.len - 1].line,
+                   TB[cb.bStart].line, TB[cb.bStart + cb.len - 1].line);
     }
     if (shown == 0) cout << "No pairs at or above " << threshold << "% similarity.\n";
+
+    // plagiarism groups: union every flagged pair (DSU)
+    DSU dsu(F.size());
+    for (auto& p : pairs) if (p.score >= threshold) dsu.unite(p.a, p.b);
+    auto groups = dsu.groups();
+    if (!groups.empty()) {
+        cout << "\nPlagiarism groups (files linked by flagged pairs):\n";
+        for (int g = 0; g < (int)groups.size(); g++) {
+            cout << "  Group " << g + 1 << " (" << groups[g].size() << " files): ";
+            for (int i = 0; i < (int)groups[g].size(); i++) cout << (i ? ", " : "") << F[groups[g][i]].name;
+            cout << "\n";
+        }
+    }
 
     // a short look below the threshold, so you can see the scores aren't hidden
     int below = 0;
